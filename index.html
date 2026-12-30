@@ -21,6 +21,7 @@
     }
     
     .btn-submit { width: 100%; padding: 20px; background: #FB7185; color: white; border: none; border-radius: 15px; font-size: 22px; font-weight: 700; cursor: pointer; transition: 0.3s; }
+    .btn-submit:disabled { opacity: 0.6; cursor: default; }
     .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); justify-content: center; align-items: center; z-index: 1000; backdrop-filter: blur(3px); }
     .modal-content { background: white; padding: 35px 25px; border-radius: 25px; width: 90%; max-width: 360px; text-align: center; }
     .modal-btns { display: flex; flex-direction: column; gap: 12px; }
@@ -60,49 +61,123 @@
 
   <script>
     const scriptUrl = 'https://script.google.com/macros/s/AKfycbweNqZrvKYvJ2R2u34TK6oFcVbcN909A3mq3rkyCKjzjiEEf6LIaVn-3GyVlnw4DCAYaQ/exec';
+    const REQUEST_TIMEOUT_MS = 15000;
+    const AUTO_RESET_MS = 4000;
+
     let currentUserName = "";
-    let autoRefreshTimer = null;
+    let autoResetTimer = null;
+    let _inFlight = false;
+
+    const nameInput = document.getElementById('userName');
+    const attendBtn = document.getElementById('attendBtn');
+    const resultDiv = document.getElementById('resultMessage');
 
     // 2. 페이지 로드 시 항상 커서를 입력창으로
     window.onload = () => {
-      document.getElementById('userName').focus();
+      nameInput.focus();
     };
 
-    document.getElementById('attendBtn').addEventListener('click', async () => {
-      const nameInput = document.getElementById('userName');
+    // 다음 회원이 이름을 입력하기 시작하면 예약된 자동 초기화를 취소해 입력이 지워지지 않게 한다.
+    nameInput.addEventListener('input', () => {
+      cancelAutoReset();
+    });
+
+    function cancelAutoReset() {
+      if (autoResetTimer) {
+        clearTimeout(autoResetTimer);
+        autoResetTimer = null;
+      }
+    }
+
+    function scheduleAutoReset(ms) {
+      cancelAutoReset();
+      autoResetTimer = setTimeout(() => {
+        autoResetTimer = null;
+        resetKiosk();
+      }, ms);
+    }
+
+    // 전체 새로고침 없이 다음 회원을 맞이할 수 있게 화면을 초기 상태로 되돌린다.
+    function resetKiosk() {
+      cancelAutoReset();
+      nameInput.value = '';
+      resultDiv.style.display = 'none';
+      resultDiv.innerHTML = '';
+      currentUserName = '';
+      nameInput.focus();
+    }
+
+    function setBusy(busy) {
+      _inFlight = busy;
+      attendBtn.disabled = busy;
+      attendBtn.textContent = busy ? '기록 중…' : '출석 하기';
+    }
+
+    function escapeHtml(text) {
+      return String(text == null ? '' : text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    // 15초 안에 응답이 없으면 요청을 중단한다.
+    async function fetchWithTimeout(url, options) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    attendBtn.addEventListener('click', async () => {
+      if (_inFlight) return;
       const name = nameInput.value.trim();
-      if (!name) { alert('성함을 입력해 주세요!'); return; }
-      
+      if (!name) { alert('성함을 입력해 주세요!'); nameInput.focus(); return; }
+
+      cancelAutoReset();
       currentUserName = name;
-      const resultDiv = document.getElementById('resultMessage');
       resultDiv.style.display = 'block';
       resultDiv.innerHTML = '⏳ 기록 중입니다...';
+      setBusy(true);
 
       try {
-        const response = await fetch(scriptUrl, { method: 'POST', body: JSON.stringify({ name: name }) });
+        const response = await fetchWithTimeout(scriptUrl, { method: 'POST', body: JSON.stringify({ name: name }) });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
         const result = await response.json();
 
-        if (result.success) {
-          resultDiv.innerHTML = `✅ <strong>${name}</strong>님, 출석 완료!<br>오늘도 즐거운 시간 되세요!`;
+        if (result && result.success) {
+          resultDiv.innerHTML = `✅ <strong>${escapeHtml(name)}</strong>님, 출석 완료!<br>오늘도 즐거운 시간 되세요!`;
           nameInput.value = '';
-          startAutoRefresh(30000);
 
           const rem = Number(result.remaining);
           if (rem === 2 || rem === 1) {
             showModal(`앞으로 <strong>${rem}회</strong>의 잔여 회차가 남았습니다.<br>미리 연장하시겠습니까? 🌸`);
           } else if (rem <= 0) {
-            setTimeout(() => { alert("모든 회차를 소모하셨습니다. 감사합니다!"); location.reload(); }, 1000);
+            resultDiv.innerHTML += '<br>모든 회차를 소모하셨습니다. 감사합니다!';
+            alert("모든 회차를 소모하셨습니다. 감사합니다!");
+            scheduleAutoReset(AUTO_RESET_MS);
+          } else {
+            scheduleAutoReset(AUTO_RESET_MS);
           }
+        } else {
+          const message = result && (result.message || result.error) ? String(result.message || result.error) : '';
+          resultDiv.innerHTML = '❌ 출석이 기록되지 않았습니다.' +
+            (message ? '<br>' + escapeHtml(message) : '<br>이름을 확인한 뒤 다시 시도해 주세요.');
+          nameInput.focus();
         }
       } catch (e) {
-        resultDiv.innerHTML = '❌ 오류가 발생했습니다.';
+        if (e && e.name === 'AbortError') {
+          resultDiv.innerHTML = '⏱️ 서버 응답이 15초 안에 오지 않았습니다.<br>출석이 이미 기록됐을 수 있으니 잠시 후 확인하고 다시 시도해 주세요.';
+        } else {
+          resultDiv.innerHTML = '❌ 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.';
+        }
+        nameInput.focus();
+      } finally {
+        setBusy(false);
       }
     });
-
-    function startAutoRefresh(ms) {
-      if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
-      autoRefreshTimer = setTimeout(() => { location.reload(); }, ms);
-    }
 
     function showModal(text) {
       document.getElementById('modalText').innerHTML = text;
@@ -110,11 +185,29 @@
     }
 
     async function handleChoice(choice) {
+      if (_inFlight) return;
       document.getElementById('infoModal').style.display = 'none';
-      if (choice === 'maybe') { location.reload(); return; }
-      await fetch(scriptUrl, { method: 'POST', body: JSON.stringify({ name: currentUserName, action: choice }) });
-      alert('네, 좋은 하루 보내세요!');
-      location.reload();
+      if (choice === 'maybe') { resetKiosk(); return; }
+
+      setBusy(true);
+      resultDiv.style.display = 'block';
+      resultDiv.innerHTML = '⏳ 연장 요청을 보내는 중입니다...';
+      try {
+        const response = await fetchWithTimeout(scriptUrl, {
+          method: 'POST',
+          body: JSON.stringify({ name: currentUserName, action: choice })
+        });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        alert('네, 좋은 하루 보내세요!');
+        resetKiosk();
+      } catch (e) {
+        resultDiv.innerHTML = (e && e.name === 'AbortError')
+          ? '⏱️ 연장 요청 응답이 15초 안에 오지 않았습니다. 직원에게 알려 주세요.'
+          : '❌ 연장 요청을 보내지 못했습니다. 직원에게 알려 주세요.';
+        nameInput.focus();
+      } finally {
+        setBusy(false);
+      }
     }
   </script>
 </body>
